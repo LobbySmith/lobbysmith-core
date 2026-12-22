@@ -7,7 +7,7 @@ extends Node
 ## player has it.
 
 enum EndReason { LEFT, HOST_LEFT }
-enum JoinError { ROOM_FULL, CODE_UNKNOWN, STEAM_MISSING, TIMEOUT }
+enum JoinError { ROOM_FULL, CODE_UNKNOWN, STEAM_MISSING, TIMEOUT, IN_PROGRESS }
 
 ## Host: after hosting. Client: after receiving the player list.
 signal session_started()
@@ -28,11 +28,21 @@ signal scene_entered()
 ## host to false; each player becomes true when they report the scene.
 signal ready_changed(id: int)
 
+## A friend invite, "Join Game" in the friend list or the Steam launch line led
+## to a valid room code. Needs start_steam(); the game decides whether to call
+## join_steam(code).
+signal invite_received(code: String)
+
+## Host only: a player sent a message with send_to_host (from = their id), or the
+## host sent one itself (from = 1).
+signal message_received(from: int, message: Variant)
+
 const SteamTransport := preload("transport_steam.gd")
 const RoomCode := preload("room_code.gd")
 const Stage := preload("stage.gd")
 const SharedState := preload("shared_state.gd")
 const Rounds := preload("rounds.gd")
+const INVITE_PREFIX := SteamTransport.INVITE_PREFIX
 const DEFAULT_PORT := 24565
 const MAX_NAME_LENGTH := 24
 # shortcut: ENet only (no address on Steam), best effort against a continuous fast flood, and 3+ honest
@@ -65,6 +75,9 @@ const INVISIBLE := [[0x80, 0x9F], [0x61C, 0x61C], [0x200B, 0x200F], [0x2028, 0x2
 		[0x2060, 0x206F], [0xFEFF, 0xFEFF], [0xAD, 0xAD]]
 
 var max_players: int = 8
+## Host only. While true, a newcomer turned away for lack of a seat gets IN_PROGRESS
+## instead of ROOM_FULL. Reset to false when the session ends.
+var in_progress: bool = false
 ## Seconds a join attempt may take. The host also drops a connection that has not
 ## become a player after this time.
 var join_timeout: float = 15.0
@@ -74,7 +87,7 @@ var join_timeout: float = 15.0
 var scene_timeout: float = 15.0
 ## 480 is Valve's test app. Use your own app id for a released game.
 var steam_app_id: int = 480
-## Name shown to others. Empty: the Steam name on Steam, "Player N" on LAN.
+## Name shown to others. Empty: the Steam name on Steam, "Player N" otherwise.
 var local_name: String = ""
 
 var _players := {}        # id -> {"name": String, "ready": bool}
@@ -87,7 +100,7 @@ var _awaiting_scene := false  # client: roster received, scene still on its way
 var _changing := false    # host only: a scene change waits for ready flags
 var _room_code := ""
 var _join_counter := 0    # host only: running number for "Player N"
-var _join_attempt := 0    # tells a stale timeout from the current attempt
+var _join_attempt := 0    # tells a stale timer from the current attempt or session
 var _steam: SteamTransport
 var _using_steam := false
 var _stage: Stage
@@ -123,8 +136,8 @@ func _ready() -> void:
 
 
 func _process(_delta: float) -> void:
-	if _using_steam:
-		_steam.poll()
+	if _steam != null:
+		_steam.poll()   # no-op until Steam is started
 	if _awaiting_scene and _stage.get_scene() != null:
 		_start_session()
 
@@ -144,10 +157,7 @@ func host_lan(port: int = DEFAULT_PORT) -> Error:
 	var error := peer.create_server(port, max_players)
 	if error != OK:
 		return error
-	multiplayer.multiplayer_peer = peer
-	_active = true
-	_join_counter = 0
-	_players = {1: _new_player(local_name)}
+	_begin_host(peer, "", local_name)
 	session_started.emit()
 	return OK
 
@@ -159,13 +169,69 @@ func join_lan(ip: String, port: int = DEFAULT_PORT) -> Error:
 	var error := peer.create_client(ip, port)
 	if error != OK:
 		return error
+	return join_peer(peer)
+
+
+## Hosts over a server the game already opened (WebSocket, an add-on's peer, ...), like
+## host_lan. Hand it over before clients connect.
+## `code` is what get_room_code() returns; it is not checked. After OK the peer
+## belongs to LobbySmith, which closes it when the session ends; a refused peer is left as
+## it is. ERR_ALREADY_IN_USE during a session or join attempt, ERR_INVALID_PARAMETER unless
+## the peer is a connected server (unique id 1).
+func host_peer(peer: MultiplayerPeer, code := "") -> Error:
+	if _active or _joining:
+		return ERR_ALREADY_IN_USE
+	if peer == null or peer is OfflineMultiplayerPeer \
+			or peer.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED \
+			or peer.get_unique_id() != 1:
+		return ERR_INVALID_PARAMETER
+	_begin_host(peer, code, local_name)
+	session_started.emit()
+	return OK
+
+
+## Joins over a client the game has just created, like join_lan: OK means "started", the
+## result arrives as session_started or join_failed. `code`, ownership and
+## ERR_ALREADY_IN_USE as for host_peer. ERR_INVALID_PARAMETER unless the peer is still
+## connecting.
+func join_peer(peer: MultiplayerPeer, code := "") -> Error:
+	if _active or _joining:
+		return ERR_ALREADY_IN_USE
+	if peer == null or peer.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTING:
+		return ERR_INVALID_PARAMETER
 	multiplayer.multiplayer_peer = peer
+	_room_code = code
 	_begin_join()
 	return OK
 
 
 func is_steam_available() -> bool:
 	return Engine.has_singleton("Steam")
+
+
+## Starts Steam (or adopts one the game started) before any session, so invites
+## and the launch line reach invite_received. False without GodotSteam or a
+## running, signed-in Steam client. Safe to call again after a failure.
+func start_steam() -> bool:
+	if not is_steam_available():
+		return false
+	_ensure_transport()
+	return _steam.start(steam_app_id)
+
+
+## Opens the Steam overlay's friend list to invite friends to the Steam session.
+## ERR_UNAVAILABLE unless this is a Steam session that already has a room code.
+## ERR_CANT_OPEN while Steam has no overlay for this game: it needs a start from
+## Steam and a few seconds after that. Show the room code instead.
+func invite_friends() -> Error:
+	if not (_active and _using_steam and _room_code != ""):
+		return ERR_UNAVAILABLE
+	return OK if _steam.invite_overlay(_room_code) else ERR_CANT_OPEN
+
+
+## The Steam lobby of this session, 0 outside a Steam session.
+func get_steam_lobby_id() -> int:
+	return _steam.lobby_id() if _active and _using_steam else 0
 
 
 ## Opens a Steam lobby with a room code. OK means "started": the result
@@ -261,7 +327,7 @@ func is_host() -> bool:
 	return _active and multiplayer.is_server()
 
 
-## The Steam room code. "" on LAN.
+## The Steam room code, or the code given to host_peer / join_peer. "" on LAN.
 func get_room_code() -> String:
 	return _room_code
 
@@ -298,6 +364,15 @@ func _is_invisible(code: int) -> bool:
 		if code >= span[0] and code <= span[1]:
 			return true
 	return false
+
+
+# The host's state. The caller emits session_started (Steam sets presence before that).
+func _begin_host(peer: MultiplayerPeer, code: String, own_name: String) -> void:
+	multiplayer.multiplayer_peer = peer
+	_active = true
+	_room_code = code
+	_join_counter = 0
+	_players = {1: _new_player(own_name)}
 
 
 func _begin_join() -> void:
@@ -343,7 +418,7 @@ func _on_peer_connected(id: int) -> void:
 		if throttled != null:
 			throttled.throttle_configure(THROTTLE_INTERVAL_MS, THROTTLE_ACCELERATION, THROTTLE_DECELERATION)
 	if is_host():
-		get_tree().create_timer(join_timeout).timeout.connect(_drop_stranger.bind(id))
+		get_tree().create_timer(join_timeout).timeout.connect(_drop_stranger.bind(id, _join_attempt))
 		var packet_peer := _packet_peer(id)
 		if packet_peer != null:
 			_strangers[id] = {"address": packet_peer.get_remote_address(), "since": Time.get_ticks_msec()}
@@ -377,11 +452,12 @@ func _packet_peer(id: int) -> ENetPacketPeer:
 ## reported the scene). Does nothing if it is gone, we are no host, or it is a player.
 ## A joiner held for a running scene change did everything right: it is checked again
 ## later (a joiner that falls back to plain waiting is dropped then).
-func _drop_stranger(id: int) -> void:
-	if not is_host() or _players.has(id):
+## `attempt` is the session the connection belonged to: a later one may reuse the id.
+func _drop_stranger(id: int, attempt: int) -> void:
+	if attempt != _join_attempt or not is_host() or _players.has(id):
 		return
 	if _held.has(id):
-		get_tree().create_timer(join_timeout).timeout.connect(_drop_stranger.bind(id))
+		get_tree().create_timer(join_timeout).timeout.connect(_drop_stranger.bind(id, attempt))
 		return
 	_pending.erase(id)
 	_disconnect_peer(id)
@@ -404,13 +480,24 @@ func _on_peer_disconnected(id: int) -> void:
 	_check_scene_change()
 
 
-func _use_steam() -> void:
+## The transport is created once and kept: it holds the Steam signals and the invite relay.
+func _ensure_transport() -> void:
 	if _steam == null:
-		_steam = SteamTransport.new()
+		_steam = _new_transport()
 		_steam.hosted.connect(_on_steam_hosted)
 		_steam.joined.connect(_on_steam_joined)
+		_steam.invite.connect(invite_received.emit)
 		_steam.failed.connect(func(reason: String):
 			_fail_attempt.call_deferred(_join_attempt, JoinError[reason]))
+
+
+## Test seam.
+func _new_transport() -> SteamTransport:
+	return SteamTransport.new()
+
+
+func _use_steam() -> void:
+	_ensure_transport()
 	_using_steam = true
 
 
@@ -418,12 +505,10 @@ func _on_steam_hosted(peer: MultiplayerPeer, code: String) -> void:
 	if not _joining:
 		peer.close()
 		return
-	multiplayer.multiplayer_peer = peer
 	_joining = false
-	_active = true
-	_room_code = code
-	_join_counter = 0
-	_players = {1: _new_player(_own_name())}
+	_begin_host(peer, code, _own_name())
+	# Before the signal: a handler may leave at once, and presence must not outlive that.
+	_steam.set_presence(code)
 	session_started.emit()
 
 
@@ -452,7 +537,7 @@ func _register(raw_name: String) -> void:
 	if not is_host() or _players.has(id) or _pending.has(id):
 		return
 	if _players.size() + _pending.size() >= max_players:
-		_rejected.rpc_id(id, JoinError.ROOM_FULL)
+		_rejected.rpc_id(id, JoinError.IN_PROGRESS if in_progress else JoinError.ROOM_FULL)
 		# Disconnect a moment later so the reason still arrives.
 		get_tree().create_timer(0.5).timeout.connect(_disconnect_peer.bind(id))
 		return
@@ -516,7 +601,7 @@ func _end_scene_change(immediate := true) -> void:
 	_changing = false
 	var serial := _stage.get_serial()
 	for id in _players:
-		if id != 1 and _players[id]["ready"]:
+		if id != 1 and _players[id]["ready"] and _reachable(id):
 			_entered.rpc_id(id, serial)
 	if immediate:
 		scene_entered.emit()
@@ -561,12 +646,51 @@ func _admit(id: int, info: Dictionary) -> void:
 	player_joined.emit(id)
 
 
-## Host: everyone but the host and `except` who has a roster, waiting ones included.
+## Host: everyone but the host and `except` who has a roster, waiting ones included,
+## and whose connection still stands.
 func _others(except: int) -> Array:
 	var ids := _players.keys() + _pending.keys()
 	ids.erase(1)
 	ids.erase(except)
-	return ids
+	return ids.filter(_reachable)
+
+
+## Host: false for an ENet or WebSocket peer whose connection is already dead but whose
+## disconnect event has not come yet (two players leaving in one frame). Other peer types
+## offer no such state: true.
+func _reachable(id: int) -> bool:
+	var web_socket := multiplayer.multiplayer_peer as WebSocketMultiplayerPeer
+	if web_socket != null:
+		var socket := web_socket.get_peer(id)
+		return socket != null and socket.get_ready_state() == WebSocketPeer.STATE_OPEN
+	if not multiplayer.multiplayer_peer is ENetMultiplayerPeer:
+		return true
+	var packet_peer := _packet_peer(id)
+	return packet_peer != null and packet_peer.get_state() == ENetPacketPeer.STATE_CONNECTED
+
+
+## Send a message to the host; it arrives as message_received(your id, message).
+## On the host it is delivered at once. ERR_UNAVAILABLE without a session.
+## A message that arrives after the host changed the scene, or from a player who is
+## not admitted yet, is dropped silently. This goes through the autoload because an
+## RPC to a node of a scene that is gone makes the engine log errors on the host.
+func send_to_host(message: Variant) -> Error:
+	if not _active:
+		return ERR_UNAVAILABLE
+	if multiplayer.is_server():
+		message_received.emit(1, message)
+	else:
+		_to_host.rpc_id(1, _stage.get_serial(), message)
+	return OK
+
+
+## Client to host. Dropped unless the sender is in the session and the scene it
+## meant (serial) is still the one on the stage.
+@rpc("any_peer", "call_remote", "reliable")
+func _to_host(serial: int, message: Variant) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	if is_host() and _players.has(id) and serial == _stage.get_serial():
+		message_received.emit(id, message)
 
 
 ## Client to host: the scene with this number is on the stage.
@@ -633,6 +757,8 @@ func _start_session() -> void:
 	_free_project_scene()
 	if needs_report:
 		_scene_ready.rpc_id(1, _stage.get_serial())
+	if _using_steam:
+		_steam.set_presence(_room_code)
 	session_started.emit()
 
 
@@ -669,6 +795,7 @@ func _fail_join(error: JoinError) -> void:
 
 func _reset() -> void:
 	if _using_steam:
+		_steam.clear_presence()
 		_steam.close()
 		_using_steam = false
 	multiplayer.multiplayer_peer.close()
@@ -679,6 +806,7 @@ func _reset() -> void:
 	_pending = {}
 	_strangers = {}
 	_held = {}
+	in_progress = false
 	_changing = false
 	_active = false
 	_joining = false

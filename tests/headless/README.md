@@ -1,6 +1,6 @@
 # Automatic run without a window
 
-One Godot process starts one more Godot process per player over ENet on the same
+One Godot process starts one more Godot process per player over ENet (or, where a scenario says so, WebSocket) on the same
 machine, and evaluates their exit codes and logs.
 
 ```
@@ -60,6 +60,8 @@ The runner here lists only the Core scenarios and unit tests. This copy runs the
 | `rounds_late` | Host, 1 client and 1 late joiner while round 2 runs: number, running flag and result are right from `session_started`, no `started`; afterwards the late joiner hears `ended` with the result |
 | `late_join` | A late joiner during a running scene gets the player list, state and scene, then the signals |
 | `late_join_8` | like `late_join`, up to the maximum of 8, the ninth player is turned away |
+| `late_join_running` | Host with `max_players = 2` and one client: with `in_progress = true` the first extra gets `IN_PROGRESS` (4) and never `session_started`; after the host clears it the second extra gets `ROOM_FULL`; `leave()` resets `in_progress` to false (state-driven: the host reacts to observed rejections, extra 2 starts after extra 1 left a marker file, both retry until they get their answer) |
+| `host_message` | `send_to_host`: `ERR_UNAVAILABLE` without a session; a client message reaches the host, the host's own arrives at once; one with an old scene serial (after a scene change) and one from a player not yet admitted are dropped silently, with no error line (the late joiner has no ordered marker, so the host waits a bounded 1.5 s) |
 | `join_stale` | Host (`max_players` 2, `join_timeout` 2 s), 1 client and 1 extra: the host disconnects a connection that never registers, and a joiner that never reports "scene is up"; the seats are free afterwards; an admitted player is never disconnected by the timer |
 | `names` | Host and 3 clients: names are stripped of control characters (code below 32 and 127), zero-width and bidi characters, trimmed and cut to 24 characters, duplicates are allowed (the name is not an identity, the peer id is); `"\tEve\nX\u007f "` with zero-width, bidi and line-separator characters in between becomes `EveX`; a name made only of invisible characters becomes `Player N`, and so does a name made only of soft hyphens (U+00AD, tested only that way, not in the client name) |
 | `join_held` | Host (`join_timeout` 2 s, `scene_timeout` 8 s), 1 client and 1 extra: the client hangs for 4 s, the change stays open; meanwhile the extra joins, reports the scene and waits longer than its `join_timeout`. The host does not disconnect it, after the change there are 3 players, `player_joined` comes exactly once, the extra never gets `join_failed` |
@@ -72,6 +74,9 @@ The runner here lists only the Core scenarios and unit tests. This copy runs the
 | `scene_change` | Host and 3 clients, three changes in a row: `ready` is `false` for everyone except the host right after the call, `scene_entered` comes once per change, `ready_changed` comes, `change_scene` during a change gives `ERR_BUSY`, the scene is fresh when changing back, one client gets `ERR_UNAUTHORIZED` |
 | `scene_change_timeout` | Host and 2 clients, `scene_timeout` 1 s: one client hangs for 3 s; `scene_entered` comes after the timeout only for the ready one, the hanging one becomes `ready` later and gets its own `scene_entered`; a timer that is still running does nothing after `leave` |
 | `scene_change_leave` | Host and 2 clients: a player who leaves during a change does not hold it up; the host checks at once, long before `scene_timeout` |
+| `leave_together` | Host and 3 clients, the host has `server_relay` off (the engine's own relay would log the same line): two clients leave in the same host frame (the host blocks 0.8 s); Core sends nothing to the dead connection, no error line; `player_left` comes twice with exactly the two vanished ids, the remaining client sees 2 players and 2 `player_left` |
+| `own_peer` | Host and 3 clients bring their own `WebSocketMultiplayerPeer` to `host_peer` / `join_peer` (`max_players` 4, `server_relay` off): the player list has 4, `get_room_code()` is the code each passed, scene, state and `send_to_host` (right sender id) work; a fifth player gets `ROOM_FULL`; two clients leave in the same host frame, `player_left` comes exactly twice, no error line; after the host leaves the last client hears `HOST_LEFT` once |
+| `own_peer_dead` | One process: a WebSocket client peer to a port nobody listens on gives exactly one `join_failed` with `TIMEOUT` within 4 s (and none after `join_timeout` 2 s has passed); then `host_peer` with a fresh server is `OK` |
 | `scene_change_join` | Host, 1 client and 1 late joiner: whoever joins during a running change is announced only afterwards; the host hears `scene_entered` twice, then `player_joined`; the late joiner gets its `scene_entered` after `session_started` |
 | `scene_change_chain` | like `scene_change_join`, but the host starts the next change right away in the `scene_entered` handler: the waiting late joiner is not admitted for the old scene; order at the host `scene_entered`, `scene_entered`, `player_joined`; its `scene_entered` comes once |
 | `scene_change_8` | like `scene_change`, with host and 7 clients (8 players) |
@@ -82,10 +87,12 @@ The runner here lists only the Core scenarios and unit tests. This copy runs the
 | `quickstart` | Host and 1 client run the guide's script (`tests/quickstart/quickstart.tscn`, the same text as in `addons/lobbysmith_core/README.md`) with its own `host()` and `join()` (fixed default port): within 10 s both show two names in `Players`, after the host's `LobbySmith.leave()` the client has no line left |
 
 Not covered: real mouse clicks on the buttons of scenes 03 and 08 (the tests trigger them by signal).
-That is checked only by hand (see the bullet on mouse clicks in the section "Not checked" in `addons/lobbysmith_core/README.md`). All scenarios run over LAN only,
-not over Steam. For what was and was not checked by hand, including Steam, see that section.
+That is checked only by hand (see the bullet on mouse clicks in the section "Tested and known limits" in
+`addons/lobbysmith_core/README.md`). All scenarios run on one machine only (ENet, `own_peer` and
+`own_peer_dead` over WebSocket), not over Steam. For what was and was not checked by hand,
+including Steam, see that section.
 
-`unit/test_docs.gd` keeps the public files honest: the script `tests/quickstart/quickstart.gd` appears verbatim in `addons/lobbysmith_core/README.md`, `LICENSE` begins with `MIT License`, `SECURITY.md` contains `Report a vulnerability`, the README has its sections.
+`unit/test_docs.gd` keeps the public files honest: the script `tests/quickstart/quickstart.gd` appears verbatim in `addons/lobbysmith_core/README.md`, `LICENSE` begins with `MIT License`, `SECURITY.md` contains `Report a vulnerability`, the README has its sections and its Session table lists `host_peer` and `join_peer`, `plugin.cfg` names the version, and `OWN_CONNECTION.md` has its headings, at most 120 lines and a WebSocket code block that appears verbatim in `tests/headless/fixtures/own_connection_example.gd` (which `own_peer` uses).
 
 `unit/test_steam_transport.gd` checks the lobby flow of `transport_steam.gd` (hosting, joining, search with 5 attempts, `ROOM_FULL`, cancel during search and join, orphaned lobby) against a **fake Steam**: a GDScript object registered as the singleton `Steam`, which records calls and sends the signals. None of this ran against real Steam. The test ends where `SteamMultiplayerPeer` would be created: a stand-in peer only remembers the lobby id.
 

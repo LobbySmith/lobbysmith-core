@@ -5,9 +5,16 @@ extends RefCounted
 ## loads in projects that do not have it. Never name its classes as types here.
 
 const RoomCode := preload("room_code.gd")
+## Launch-line / connect-string marker: "+lobbysmith_join CODE".
+const INVITE_PREFIX := "+lobbysmith_join"
 const CODE_KEY := "lobbysmith_code"
+## Launch-line marker Steam uses when "Join Game" starts the game: "+connect_lobby ID".
+const CONNECT_LOBBY := "+connect_lobby"
+## One click can arrive both as connect text and as lobby: the same code within this is one invite.
+const INVITE_WINDOW_MS := 2000
 const SEARCH_ATTEMPTS := 5
 const SEARCH_INTERVAL := 2.0
+const MAX_LOBBY_MEMBERS := 250   # Steam's limit
 const ENTER_SUCCESS := 1    # Steam chat room enter responses
 const ENTER_FULL := 4
 
@@ -15,6 +22,8 @@ signal hosted(peer: MultiplayerPeer, code: String)
 signal joined(peer: MultiplayerPeer, code: String)
 ## reason is the name of a LobbySmith.JoinError value.
 signal failed(reason: String)
+## A valid room code arrived from a friend invite, "Join Game" or the launch line.
+signal invite(code: String)
 
 var _steam: Object
 var _mode := ""             # "", "host" or "join"
@@ -24,18 +33,23 @@ var _cancelled_id := 0      # a join cancelled before Steam answered; kept acros
 var _code := ""
 var _searches := 0
 var _operation := 0         # tells a stale retry timer from the current attempt
+var _invite_lobby := 0      # a lobby someone wants to join, until Steam sends its data
+var _invite_asked := 0      # when that was, in ticks msec
+var _emitted := {}          # room code -> ticks msec of its last invite
 
 
 func host(app_id: int, max_players: int) -> void:
-	if not _setup(app_id):
+	if not start(app_id):
 		failed.emit("STEAM_MISSING")
 		return
 	_start("host")
-	_steam.createLobby(_constant("LOBBY_TYPE_PUBLIC"), max_players)
+	# The extra seat is never a player's seat: it lets a joiner reach the host, which says why it
+	# turns them away. Steam's search hides full lobbies.
+	_steam.createLobby(_constant("LOBBY_TYPE_PUBLIC"), clampi(max_players + 1, 2, MAX_LOBBY_MEMBERS))
 
 
 func join(app_id: int, code: String) -> void:
-	if not _setup(app_id):
+	if not start(app_id):
 		failed.emit("STEAM_MISSING")
 		return
 	if not RoomCode.is_valid(code):
@@ -63,20 +77,123 @@ func get_persona_name() -> String:
 	return _steam.getPersonaName() if _steam != null else ""
 
 
-func _setup(app_id: int) -> bool:
+## Adopts a Steam the game already started, else starts it. Retried on the next call after a failure.
+func start(app_id: int) -> bool:
 	if _steam != null:
 		return true
 	if not Engine.has_singleton("Steam"):
 		return false
 	var steam := Engine.get_singleton("Steam")
-	var result: Dictionary = steam.steamInitEx(app_id, false)
-	if result.get("status", -1) != 0:
+	# Older GodotSteam has no get_steam_init_result: fall back to steamInitEx.
+	var running: bool = steam.has_method("get_steam_init_result") \
+			and steam.get_steam_init_result().get("status", -1) == 0
+	if not running and steam.steamInitEx(app_id, false).get("status", -1) != 0:
 		return false   # Steam client not running or not signed in
 	_steam = steam
 	_steam.connect("lobby_created", _on_lobby_created)
 	_steam.connect("lobby_match_list", _on_lobby_match_list)
 	_steam.connect("lobby_joined", _on_lobby_joined)
+	if _steam.has_signal("join_game_requested"):
+		_steam.connect("join_game_requested", _on_join_game_requested)
+	if _steam.has_signal("join_requested"):
+		_steam.connect("join_requested", _on_join_requested)
+	if _steam.has_signal("lobby_data_update"):
+		_steam.connect("lobby_data_update", _on_lobby_data_update)
+	var line: String = " ".join(OS.get_cmdline_args())
+	if _steam.has_method("getLaunchCommandLine"):
+		line = _steam.getLaunchCommandLine() + " " + line
+	var code := code_from_connect(line)
+	if code != "":
+		_emit_invite.call_deferred(code, Time.get_ticks_msec())
+	else:
+		var lobby := lobby_from_connect(line)
+		if lobby != 0:
+			_request_invite_lobby(lobby)
 	return true
+
+
+func is_started() -> bool:
+	return _steam != null
+
+
+func lobby_id() -> int:
+	return _lobby_id
+
+
+func set_presence(code: String) -> void:
+	if _steam != null:
+		_steam.setRichPresence("connect", INVITE_PREFIX + " " + code)
+
+
+func clear_presence() -> void:
+	if _steam != null:
+		_steam.setRichPresence("connect", "")   # an empty value deletes only our key
+
+
+## False if Steam has no overlay for this game, so nothing would open.
+func invite_overlay(code: String) -> bool:
+	if _steam == null or (_steam.has_method("isOverlayEnabled") and not _steam.isOverlayEnabled()):
+		return false
+	_steam.activateGameOverlayInviteDialogConnectString(INVITE_PREFIX + " " + code)
+	return true
+
+
+## The room code after INVITE_PREFIX in text, or "" if there is none or it is invalid.
+static func code_from_connect(text: String) -> String:
+	var tokens := text.replace("\t", " ").replace("\n", " ").split(" ", false)
+	var i := tokens.find(INVITE_PREFIX)
+	if i == -1 or i + 1 >= tokens.size():
+		return ""
+	var code := RoomCode.normalize(tokens[i + 1])
+	return code if RoomCode.is_valid(code) else ""
+
+
+## The lobby id after CONNECT_LOBBY in text, or 0 if there is none or it is not a positive number.
+static func lobby_from_connect(text: String) -> int:
+	var tokens := text.replace("\t", " ").replace("\n", " ").split(" ", false)
+	var i := tokens.find(CONNECT_LOBBY)
+	if i == -1 or i + 1 >= tokens.size() or not tokens[i + 1].is_valid_int() \
+			or tokens[i + 1].length() > 18:   # lobby ids have 18 digits; to_int() logs an error beyond 64 bits
+		return 0
+	return maxi(tokens[i + 1].to_int(), 0)
+
+
+func _on_join_game_requested(_user: int, connect: String) -> void:
+	var code := code_from_connect(connect)
+	if code != "":
+		_emit_invite(code, Time.get_ticks_msec())
+
+
+func _on_join_requested(lobby_id: int, _friend: int) -> void:
+	_request_invite_lobby(lobby_id)
+
+
+## The room code is in the lobby's data, which Steam has to be asked for first.
+func _request_invite_lobby(lobby_id: int) -> void:
+	if not _steam.has_method("requestLobbyData"):
+		return
+	_invite_lobby = lobby_id
+	_invite_asked = Time.get_ticks_msec()
+	_steam.requestLobbyData(lobby_id)
+
+
+func _on_lobby_data_update(success: int, lobby_id: int, _member_id: int) -> void:
+	if lobby_id != _invite_lobby:
+		return
+	_invite_lobby = 0
+	if success == 0:
+		return
+	var code := RoomCode.normalize(_steam.getLobbyData(lobby_id, CODE_KEY))
+	if RoomCode.is_valid(code):
+		_emit_invite(code, _invite_asked)
+
+
+## since is when the click behind this invite reached us.
+func _emit_invite(code: String, since: int) -> void:
+	if _emitted.has(code) and _emitted[code] >= since - INVITE_WINDOW_MS:
+		return
+	_emitted[code] = Time.get_ticks_msec()
+	invite.emit(code)
 
 
 func _start(mode: String) -> void:

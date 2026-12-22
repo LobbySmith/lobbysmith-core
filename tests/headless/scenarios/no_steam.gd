@@ -8,6 +8,9 @@ func run(peer: Node) -> void:
 	if lobbysmith.is_steam_available():
 		peer.fail_and_quit("GodotSteam is installed in the main project; this test needs it absent")
 		return
+	if lobbysmith.start_steam() or lobbysmith.invite_friends() != ERR_UNAVAILABLE or lobbysmith.get_steam_lobby_id() != 0:
+		peer.fail_and_quit("start_steam / invite_friends / get_steam_lobby_id without GodotSteam")
+		return
 	if lobbysmith.host_steam() != OK:
 		peer.fail_and_quit("host_steam should return OK and report through the signal")
 		return
@@ -24,6 +27,9 @@ func run(peer: Node) -> void:
 		return
 	if lobbysmith.host_lan(peer.port) != OK or not lobbysmith.is_active():
 		peer.fail_and_quit("LAN should still work without GodotSteam")
+		return
+	if lobbysmith.invite_friends() != ERR_UNAVAILABLE or lobbysmith.get_steam_lobby_id() != 0:
+		peer.fail_and_quit("invite_friends / get_steam_lobby_id in a LAN session")
 		return
 	if lobbysmith.host_steam() != ERR_ALREADY_IN_USE:
 		peer.fail_and_quit("host_steam during a session should be ERR_ALREADY_IN_USE")

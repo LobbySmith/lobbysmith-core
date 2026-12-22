@@ -41,9 +41,9 @@ func _ready() -> void:
 
 
 func pass_and_quit() -> void:
-	# Clients leave one after another. When two clients disconnect in the same
-	# host frame, Godot's server relay tries to tell one about the other and
-	# logs "Unable to send packet on channel 0" (engine noise, Godot 4.7.2).
+	# Clients leave one after another. Core's own sends skip players that are gone,
+	# but when two clients disconnect in the same host frame, Godot's server relay
+	# still logs "Unable to send packet on channel 0" (engine, Godot 4.7.2); the stagger stays for that.
 	if role != "host":
 		await get_tree().create_timer(0.15 * index).timeout
 	print("RESULT: PASS")
